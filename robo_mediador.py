@@ -82,6 +82,17 @@ def stop_execution():
 
 ################################################################
 
+def _emitir_progresso(callback, **dados):
+    # Repassa o andamento para a interface sem deixar um erro de desenho derrubar a automação
+    if callback is None:
+        return
+    try:
+        callback(dados)
+    except Exception:
+        pass
+
+################################################################
+
 def load_last_excel_path():
     config = configparser.ConfigParser()
     if os.path.exists(config_file_path):
@@ -1183,7 +1194,7 @@ def limpar_diretorio(diretorio):
 
 #############################################################################
 
-def main(caminho_excel=None, base_path_param=None, loja_inicial=None, update_callback=None): #  parte principal do código
+def main(caminho_excel=None, base_path_param=None, loja_inicial=None, update_callback=None, progresso_callback=None): #  parte principal do código
     global _stop_flag, _browser_driver
     global mediador_dir, historico_dir, download_dir, atrasados_dir
     global pasta_log, arquivo_log, diretorio_log, caminho_log_hist
@@ -1236,6 +1247,12 @@ def main(caminho_excel=None, base_path_param=None, loja_inicial=None, update_cal
     except Exception as e:
         log_fallback = "log_erro_inicializacao.txt"
         log_erro(arquivo_log if 'arquivo_log' in locals() else log_fallback, f'Erro ao carregar o arquivo Excel: {e}')
+        _emitir_progresso(
+            progresso_callback,
+            etapa="finalizando",
+            mensagem=f"Erro ao carregar a base de dados: {e}",
+            erro_fatal=str(e),
+        )
         return
 
     loja_final_para_iniciar = None
@@ -1269,17 +1286,54 @@ def main(caminho_excel=None, base_path_param=None, loja_inicial=None, update_cal
                 print(f"AVISO: Nenhuma loja encontrada no Excel a partir do número '{loja_inicial}'. O processamento não será iniciado.")
                 if update_callback:
                     update_callback(f"Loja '{loja_inicial}' não encontrada na planilha.")
+                _emitir_progresso(
+                    progresso_callback,
+                    etapa="finalizando",
+                    mensagem=f"Loja '{loja_inicial}' não encontrada na planilha.",
+                    erro_fatal=f"Loja '{loja_inicial}' não encontrada na planilha.",
+                )
                 return
         except (ValueError, TypeError):
             print(f"Valor '{loja_inicial}' inválido para loja inicial. Iniciando do começo.")
             iniciar_processamento_agora = True
 
+    total_lojas_planejadas = 0
+    for row in df.itertuples(index=False):
+        try:
+            numero_loja = int(row[0])
+        except (ValueError, TypeError):
+            continue
+        if not iniciar_processamento_agora and loja_final_para_iniciar is not None:
+            if numero_loja < loja_final_para_iniciar:
+                continue
+        total_lojas_planejadas += 1
+
+    _emitir_progresso(
+        progresso_callback,
+        etapa="inicio",
+        total_lojas=total_lojas_planejadas,
+        base=caminho_excel,
+        pasta=base_path_param,
+        loja_inicial=loja_inicial,
+    )
+
     # Chama a função criar_browser    
+    _emitir_progresso(
+        progresso_callback,
+        etapa="navegador",
+        mensagem="Abrindo o navegador do Mediador.",
+    )
     try:
         _browser_driver = criar_browser(download_dir)
         browser = _browser_driver
     except Exception as e:
         log_erro(arquivo_log, f"Ocorreu um erro ao abrir o Chrome: {str(e)}")
+        _emitir_progresso(
+            progresso_callback,
+            etapa="finalizando",
+            mensagem=f"Erro ao abrir o navegador: {e}",
+            erro_fatal=str(e),
+        )
         return
 
     if browser is not None:
@@ -1290,6 +1344,7 @@ def main(caminho_excel=None, base_path_param=None, loja_inicial=None, update_cal
 
             contador_lojas_processadas = 0        
             RESTART_A_CADA = 50
+            indice_loja = 0
 
             for row in df.itertuples(index=False):
                 numloja = row[0]
@@ -1322,14 +1377,46 @@ def main(caminho_excel=None, base_path_param=None, loja_inicial=None, update_cal
                 codsind = str(row[1])
                 numloja = numloja_atual
 
+                indice_loja += 1
+                _emitir_progresso(
+                    progresso_callback,
+                    etapa="loja",
+                    numero=numloja,
+                    cnpj=cnpj,
+                    municipio=municipio,
+                    sindicato=codsind,
+                    indice=indice_loja,
+                    total_lojas=total_lojas_planejadas,
+                )
+
                 sind_bruto = codsind.strip()
                 if sind_bruto.upper() == "FECHADA":
                     registrar_loja_pulada(numloja, cnpj, municipio, codsind, "Loja fechada - foi pulada")
                     print(f"[STATUS] Loja {numloja} fechada (CÓD. SIND='{codsind}'). Pulada.")
+                    _emitir_progresso(
+                        progresso_callback,
+                        etapa="loja_resultado",
+                        numero=numloja,
+                        cnpj=cnpj,
+                        indice=indice_loja,
+                        total_lojas=total_lojas_planejadas,
+                        resultado="PULADA",
+                        motivo="Loja fechada",
+                    )
                     continue
                 if not sind_bruto or sind_bruto.lower() in ("nan", "none"):
                     registrar_loja_pulada(numloja, cnpj, municipio, "não informado", "Código do sindicato não informado - foi pulada")
                     print(f"[STATUS] Loja {numloja} sem código de sindicato. Pulada.")
+                    _emitir_progresso(
+                        progresso_callback,
+                        etapa="loja_resultado",
+                        numero=numloja,
+                        cnpj=cnpj,
+                        indice=indice_loja,
+                        total_lojas=total_lojas_planejadas,
+                        resultado="PULADA",
+                        motivo="Código do sindicato não informado",
+                    )
                     continue 
 
                 dias_de_atraso = 0
@@ -1374,6 +1461,16 @@ def main(caminho_excel=None, base_path_param=None, loja_inicial=None, update_cal
 
                 if not cnpj or cnpj == 'None':
                     print(f"CNPJ ausente ou inválido, pulando: CNPJ lido: {cnpj}")
+                    _emitir_progresso(
+                        progresso_callback,
+                        etapa="loja_resultado",
+                        numero=numloja,
+                        cnpj=cnpj,
+                        indice=indice_loja,
+                        total_lojas=total_lojas_planejadas,
+                        resultado="PULADA",
+                        motivo="CNPJ ausente ou inválido",
+                    )
                     continue
 
                 if contador_lojas_processadas > 0 and contador_lojas_processadas % RESTART_A_CADA == 0:  # Retart periódico do driver
@@ -1421,10 +1518,32 @@ def main(caminho_excel=None, base_path_param=None, loja_inicial=None, update_cal
                 # Se a loja deu erro nas 3 tentativas, registra no histórico pra ela não sumir sem deixar rastro
                 if not processado:
                     registrar_loja_pulada(numloja, cnpj, municipio, codsind, f"Erro após {MAX_TENTATIVAS_LOJA} tentativas - foi pulada")
+                    _emitir_progresso(
+                        progresso_callback,
+                        etapa="loja_resultado",
+                        numero=numloja,
+                        cnpj=cnpj,
+                        indice=indice_loja,
+                        total_lojas=total_lojas_planejadas,
+                        resultado="FALHA",
+                        motivo=f"Erro após {MAX_TENTATIVAS_LOJA} tentativas",
+                    )
+                else:
+                    _emitir_progresso(
+                        progresso_callback,
+                        etapa="loja_resultado",
+                        numero=numloja,
+                        cnpj=cnpj,
+                        indice=indice_loja,
+                        total_lojas=total_lojas_planejadas,
+                        resultado="PROCESSADA",
+                        motivo="",
+                    )
 
                 contador_lojas_processadas += 1
                 _falhas_consecutivas.pop(numloja, None)
 
+            email_enviado = False
             if not _stop_flag:
                 print("Processamento concluído.")
                 email_enviado = False
@@ -1439,8 +1558,29 @@ def main(caminho_excel=None, base_path_param=None, loja_inicial=None, update_cal
                 else:
                     print("[LIMPEZA] Email não enviado. Diretório NÃO limpo.")
 
+            if _stop_flag:
+                mensagem_final = "Processo interrompido. O relatório não será enviado."
+            elif email_enviado:
+                mensagem_final = "Processamento concluído e relatório enviado por e-mail."
+            else:
+                mensagem_final = "Processamento concluído. Relatório não enviado; verifique os logs."
+
+            _emitir_progresso(
+                progresso_callback,
+                etapa="finalizando",
+                mensagem=mensagem_final,
+                email_enviado=email_enviado,
+                interrompido=_stop_flag,
+            )
+
         except Exception as e:
             log_erro(arquivo_log, f"Ocorreu um erro na execução principal: {str(e)}", cnpj=locals().get('cnpj'))
+            _emitir_progresso(
+                progresso_callback,
+                etapa="finalizando",
+                mensagem=f"Erro durante a execução: {e}",
+                erro_fatal=str(e),
+            )
         finally:
             if browser:
                 browser.quit()
