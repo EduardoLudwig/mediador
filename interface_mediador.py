@@ -8,7 +8,8 @@ import customtkinter as ctk
 
 import pythoncom
 
-from robo_mediador import (
+# A interface fica na raiz do projeto; os módulos do robô ficam no pacote src/
+from src.robo_mediador import (
     APP_CONFIG_DIR,
     PASTA_LOG_PERMANENTE,
     load_last_excel_path,
@@ -18,7 +19,7 @@ from robo_mediador import (
     save_last_work_path,
     stop_execution,
 )
-from enviar_email import enviar_relatorio
+from src.enviar_email import enviar_relatorio
 
 AUTO_CLOSE_MS = 4000
 APP_TITLE = "Robô Mediador"
@@ -79,7 +80,7 @@ class App:
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
 
         try:
-            self.root.iconbitmap(resource_path("mediador_icon.ico"))
+            self.root.iconbitmap(resource_path(os.path.join("src", "mediador_icon.ico")))
         except Exception:
             pass
 

@@ -23,7 +23,7 @@ from selenium.common.exceptions import TimeoutException
 from selenium.common.exceptions import InvalidSessionIdException
 from selenium.common.exceptions import StaleElementReferenceException
 import subprocess
-from enviar_email import enviar_relatorio, contar_arquivos_download
+from .enviar_email import enviar_relatorio, contar_arquivos_download  # módulo vizinho, no pacote src
 
 APP_CONFIG_DIR = os.path.join(os.path.expanduser("~"), ".RoboMediador")
 os.makedirs(APP_CONFIG_DIR, exist_ok=True)

@@ -1,6 +1,6 @@
 pyinstaller --console --noconfirm --clean --onefile --windowed `
   --name "Robô Mediador V3" `
-  --icon "src/mediador_icon.ico" `
+  --icon "$PWD\src\mediador_icon.ico" `
   --specpath "build" `
   --hidden-import pythoncom `
   --hidden-import win32com.client `
@@ -8,6 +8,5 @@ pyinstaller --console --noconfirm --clean --onefile --windowed `
   --collect-all customtkinter `
   --collect-data customtkinter `
   --collect-all selenium `
-  --collect-all pymupdf `
-  --collect-all webdriver_manager src/interface_mediador.py
+  --collect-all webdriver_manager interface_mediador.py
 
