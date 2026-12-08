@@ -80,13 +80,17 @@ def carregar_config_email():
 ################################################################
 
 def contar_arquivos_download(diretorio_downloads):
-    padrao = os.path.join(diretorio_downloads, "**", "*.pdf")
+    padrao = os.path.join(glob.escape(diretorio_downloads), "**", "*.pdf")  # escape: "[" ou "]" no caminho não zeram a contagem
     arquivos = glob.glob(padrao, recursive=True)
     return len(arquivos)
 
 ################################################################
 
+PASTAS_DA_LEITURA = ("Downloads", "Histórico", "Logs")
+
 def compactar_pasta_7z(pasta_origem, data_execucao=None):
+    # Compacta as pastas da leitura (Downloads, Histórico e Logs) que estão dentro de pasta_origem.
+    # O .7z fica na pasta acima (a pasta de trabalho) e é apagado depois do envio
     pasta_origem = os.path.normpath(pasta_origem)
 
     if not os.path.isfile(SEVENZIP_PATH):
@@ -101,13 +105,15 @@ def compactar_pasta_7z(pasta_origem, data_execucao=None):
     caminho_7z = os.path.join(pasta_pai, nome_arquivo)
 
     try:
+        # cwd=pasta_origem e nomes relativos: no anexo, as pastas aparecem na raiz (sem a pasta do rascunho em volta)
         resultado = subprocess.run(
             [
                 SEVENZIP_PATH,
                 "a", "-t7z", "-mx=5",
                 caminho_7z,
-                pasta_origem
+                *PASTAS_DA_LEITURA
             ],
+            cwd=pasta_origem,
             capture_output=True,
             text=True,
             timeout=TIMEOUT_7Z,
@@ -192,7 +198,8 @@ def _log_erro_email(arquivo_log, mensagem):
 
 ################################################################
 
-def enviar_relatorio(mediador_dir, data_execucao=None, arquivo_log=None, caminho_base=None):
+def enviar_relatorio(pasta_leitura, data_execucao=None, arquivo_log=None, caminho_base=None):
+    # pasta_leitura: pasta com Downloads, Histórico e Logs desta execução (o rascunho, antes de virar a leitura oficial)
     # caminho_base: planilha Excel usada na leitura; aparece no corpo do email (opcional)
     try:
         remetente, senha, destinatarios = carregar_config_email() # devolve tupla de 3 elementos
@@ -200,11 +207,7 @@ def enviar_relatorio(mediador_dir, data_execucao=None, arquivo_log=None, caminho
         _log_erro_email(arquivo_log, f"[EMAIL] Erro ao carregar configuração: {e}")
         return False
 
-    pastas_obrigatorias = {
-        "Downloads": os.path.join(mediador_dir, "Downloads"),
-        "Histórico": os.path.join(mediador_dir, "Histórico"),
-        "Logs": os.path.join(mediador_dir, "Logs"),
-    }
+    pastas_obrigatorias = {nome: os.path.join(pasta_leitura, nome) for nome in PASTAS_DA_LEITURA}
     for nome_pasta, caminho_pasta in pastas_obrigatorias.items():
         if not os.path.isdir(caminho_pasta):
             _log_erro_email(arquivo_log, f"[EMAIL] Pasta obrigatória '{nome_pasta}' não encontrada em {caminho_pasta}. Email NÃO enviado.")
@@ -217,7 +220,7 @@ def enviar_relatorio(mediador_dir, data_execucao=None, arquivo_log=None, caminho
 
     print("[EMAIL] Compactando pasta de leitura...")
     try:
-        caminho_7z = compactar_pasta_7z(mediador_dir, data_ref)
+        caminho_7z = compactar_pasta_7z(pasta_leitura, data_ref)
     except Exception as e:
         _log_erro_email(arquivo_log, f"[EMAIL] Erro ao compactar: {e}")
         return False

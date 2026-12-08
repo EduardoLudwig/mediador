@@ -11,7 +11,6 @@ import pythoncom
 from robo_mediador import (
     APP_CONFIG_DIR,
     PASTA_LOG_PERMANENTE,
-    limpar_diretorio,
     load_last_excel_path,
     load_last_work_path,
     main,
@@ -60,6 +59,8 @@ class App:
         self.browser_instance = None
         self.erro_fatal = None
         self.email_enviado = False
+        self.leitura_publicada = None  # None: o robô não informou (ex.: erro fatal, tratado à parte)
+        self.mensagem_final = ""
         self.interrompido = False
         self.thread = None
         self.resumo = {
@@ -895,6 +896,8 @@ class App:
 
         self.erro_fatal = None
         self.email_enviado = False
+        self.leitura_publicada = None
+        self.mensagem_final = ""
         self.interrompido = False
         self._set_processing_state(True)
         self._definir_status(
@@ -1010,9 +1013,16 @@ class App:
 
             self._definir_atividade(titulo, detalhe)
             self._registrar_resultado_loja(resultado)
+        elif etapa == "publicando":
+            self._definir_atividade(
+                "Publicando a leitura",
+                dados.get("mensagem", "Trocando a leitura oficial pela nova."),
+            )
         elif etapa == "finalizando":
             self.erro_fatal = dados.get("erro_fatal")
             self.email_enviado = bool(dados.get("email_enviado"))
+            self.leitura_publicada = dados.get("leitura_publicada")
+            self.mensagem_final = dados.get("mensagem", "")
             self.interrompido = bool(dados.get("interrompido"))
             self._definir_atividade(
                 "Finalizando execução",
@@ -1047,6 +1057,13 @@ class App:
                 "Execução interrompida",
                 COR_NEUTRO,
                 "O processamento foi interrompido pelo usuário.",
+            )
+        elif self.leitura_publicada is False:
+            # Ex.: nenhum documento baixado ou pasta oficial em uso na hora da troca: continua valendo a leitura anterior
+            self._definir_status(
+                "Leitura não publicada",
+                COR_ERRO,
+                self.mensagem_final or "A leitura anterior foi mantida. Consulte os logs.",
             )
         else:
             detalhe = (
@@ -1109,9 +1126,11 @@ class App:
             "3. Opcionalmente, informe o número da loja em que o processamento deve começar. "
             "Se ficar em branco, o robô começa pela primeira loja da base.\n\n"
             "4. Clique em INICIAR PROCESSAMENTO.\n\n"
-            "O robô consulta o Mediador para cada loja, baixa os documentos encontrados, "
-            "renomeia e converte os arquivos, envia o relatório por e-mail e limpa a pasta "
-            "de trabalho quando o envio é concluído.\n\n"
+            "O robô consulta o Mediador para cada loja e baixa, renomeia e converte os "
+            "documentos na pasta _Leitura em andamento. Se a execução chegar ao fim com "
+            "pelo menos um documento, ele envia o relatório por e-mail e essa leitura passa "
+            "a ser a oficial (Downloads, Histórico e Logs); a oficial anterior fica em "
+            "_Leitura anterior <data>. Se der errado, a leitura oficial não muda.\n\n"
             "Os logs permanentes ficam em:\n"
             f"{PASTA_LOG_PERMANENTE}\n\n"
             "Use o botão ABRIR LOGS para acessar essa pasta.",

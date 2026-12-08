@@ -22,7 +22,7 @@ from selenium.common.exceptions import TimeoutException
 from selenium.common.exceptions import InvalidSessionIdException
 from selenium.common.exceptions import StaleElementReferenceException
 import subprocess
-from enviar_email import enviar_relatorio
+from enviar_email import enviar_relatorio, contar_arquivos_download
 
 APP_CONFIG_DIR = os.path.join(os.path.expanduser("~"), ".RoboMediador")
 os.makedirs(APP_CONFIG_DIR, exist_ok=True)
@@ -30,6 +30,21 @@ config_file_path = os.path.join(APP_CONFIG_DIR, "config.ini")
 # Pasta de logs que a limpeza pós-email NÃO apaga (fica fora da pasta de trabalho, junto do config.ini dentro da pasta .RoboMediador dentro do usuario no C)
 PASTA_LOG_PERMANENTE = os.path.join(APP_CONFIG_DIR, "Logs Permanentes")
 os.makedirs(PASTA_LOG_PERMANENTE, exist_ok=True)
+
+# Pastas da leitura dentro da pasta de trabalho. O robô baixa no rascunho e, só no fim, se a execução deu certo,
+# o rascunho vira a leitura oficial (Downloads, Histórico e Logs), que é a que o agente Leitura CCTs lê.
+# Assim a leitura oficial nunca fica vazia nem pela metade
+PASTA_RASCUNHO = "_Leitura em andamento"
+PASTA_ANTERIOR = "_Leitura anterior"  # cópia da leitura oficial da semana anterior (só uma, com a data no nome)
+PASTAS_DA_LEITURA = ("Downloads", "Histórico", "Logs")
+TENTATIVAS_TROCA = 10  # o Windows não renomeia pasta com arquivo aberto (ex.: o agente lendo um PDF): tenta de novo
+ESPERA_TROCA_S = 30
+# Gravado no rascunho quando a execução começa pela primeira loja da base e o navegador abre. Uma leitura sem ele
+# (ex.: só retomada pela loja inicial, sem a parte anterior) é parcial e nunca é publicada
+MARCADOR_INICIO_COMPLETO = "_inicio_completo.txt"
+MENSAGEM_NAVEGADOR_FALHOU = "Não foi possível reabrir o navegador. A leitura anterior foi mantida e o relatório não foi enviado."
+TENTATIVAS_RAPIDAS = 20  # quando a oficial está fora do lugar: tentativas curtas (no máximo ~10 s)
+ESPERA_RAPIDA_S = 0.5
 
 ################################################################
 
@@ -128,9 +143,12 @@ def log_erro(arquivo_log, mensagem, cnpj=None, numloja=None):
     )
     # Grava o erro em dois lugares: no Logs da pasta de trabalho (vai no email e é limpo depois) e no Logs Permanentes em ~/.RoboMediador, com o mesmo nome de arquivo (não é apagado pela limpeza pós-email, guarda os 30 mais recentes, serve para rastreabilidade)
     arquivo_log_permanente = os.path.join(PASTA_LOG_PERMANENTE, os.path.basename(arquivo_log))
-    for caminho in (arquivo_log, arquivo_log_permanente):
-        with open(caminho, 'a', encoding='utf-8') as log:
-            log.write(layout_mensagem)
+    for caminho in dict.fromkeys((arquivo_log, arquivo_log_permanente)):  # dict.fromkeys: não grava duas vezes quando já é o permanente
+        try:
+            with open(caminho, 'a', encoding='utf-8') as log:
+                log.write(layout_mensagem)
+        except OSError as e:  # ex.: a pasta Logs do rascunho já virou a oficial; o permanente continua recebendo
+            print(f"Não foi possível gravar o log em {caminho}: {e}")
     print(layout_mensagem)
 
 ################################################################
@@ -1180,24 +1198,260 @@ def criar_browser(download_dir):
     return driver
 #############################################################################
 
-def limpar_diretorio(diretorio):
-    # Apaga só as pastas que o próprio robô cria, o resto da pasta de trabalho fica intacto (dessa forma podemos manter um log permanente de todas as rotinas)
-    pastas_do_robo = ["Downloads", "Histórico", "Logs"]
-    for nome in pastas_do_robo:
+def _renomear_com_retentativas(origem, destino, tentativas=None, espera=None, progresso_callback=None):
+    # O Windows não deixa renomear uma pasta que tem arquivo aberto (ex.: o agente lendo um PDF, ou o antivírus
+    # conferindo arquivos recém-criados): tenta de novo antes de desistir
+    tentativas = tentativas or TENTATIVAS_TROCA
+    espera = ESPERA_TROCA_S if espera is None else espera
+    for tentativa in range(1, tentativas + 1):
+        try:
+            os.rename(origem, destino)
+            return
+        except OSError as e:
+            if tentativa == tentativas:
+                raise
+            mensagem = f"'{os.path.basename(origem)}' em uso; nova tentativa em {espera:g}s ({tentativa}/{tentativas})."
+            print(f"[TROCA] {mensagem} ({e})")
+            if espera >= 5:  # só avisa a tela nas esperas longas
+                _emitir_progresso(progresso_callback, etapa="publicando", mensagem=mensagem)
+            time.sleep(espera)
+
+#############################################################################
+
+def _renomear_rapido(origem, destino):
+    # Para os passos em que a pasta oficial está fora do lugar e não dá para esperar muito (no máximo ~10 s).
+    # Logo depois do 7-Zip, o Windows às vezes nega o acesso por alguns milissegundos, sem nenhum arquivo aberto
+    _renomear_com_retentativas(origem, destino, tentativas=TENTATIVAS_RAPIDAS, espera=ESPERA_RAPIDA_S)
+
+#############################################################################
+
+SUFIXO_PRONTA = "_nova"  # ex.: Downloads_nova: a pasta nova espera ao lado da oficial (o agente lê só a oficial)
+# Só as cópias com o nome que o robô cria (ex.: "_Leitura anterior 07-12-2026" ou "... 07-12-2026 11-30-23") são apagadas
+RE_COPIA_DO_ROBO = re.compile(r"^" + re.escape(PASTA_ANTERIOR) + r" \d{2}-\d{2}-\d{4}( \d{2}-\d{2}-\d{2})?$")
+
+def _nome_copia_nova(diretorio):
+    # Cópia desta troca, com a data (ex.: "_Leitura anterior 07-12-2026"). Um nome novo a cada troca:
+    # assim um arquivo aberto na cópia antiga (alguém comparando com a semana passada) não impede a publicação
+    base = f"{PASTA_ANTERIOR} {datetime.now().strftime('%d-%m-%Y')}"
+    copia = os.path.join(diretorio, base)
+    if os.path.exists(copia):  # duas trocas no mesmo dia
+        copia = os.path.join(diretorio, f"{base} {datetime.now().strftime('%H-%M-%S')}")
+    return copia
+
+#############################################################################
+
+def _apagar_copias_antigas(diretorio, copia_atual, arquivo_log):
+    # Mantém só a cópia desta troca. O que não puder ser apagado agora (arquivo aberto) fica para a próxima troca
+    for nome in os.listdir(diretorio):
         caminho = os.path.join(diretorio, nome)
+        if not (RE_COPIA_DO_ROBO.match(nome) and os.path.isdir(caminho)):
+            continue
+        if os.path.normcase(caminho) == os.path.normcase(copia_atual):
+            continue
+        shutil.rmtree(caminho, ignore_errors=True)
         if os.path.isdir(caminho):
+            log_erro(arquivo_log, f"A cópia antiga '{nome}' não pôde ser apagada por completo (arquivo aberto?). Será apagada na próxima troca.")
+
+#############################################################################
+
+def _remover_se_vazia(pasta):
+    try:
+        if os.path.isdir(pasta) and not os.listdir(pasta):
+            os.rmdir(pasta)
+    except OSError:
+        pass
+
+#############################################################################
+
+def _colocar_no_lugar(diretorio, nome, pronta, copia, progresso_callback=None):
+    # Passos 2 e 3 da troca de uma pasta: a oficial vai para a cópia e a pasta pronta (ex.: Downloads_nova) entra no lugar.
+    # Devolve True se guardou a oficial antiga na cópia. Se der errado, a oficial antiga continua (ou volta) no lugar e o
+    # erro sobe; a pasta pronta fica esperando ao lado, e o início da próxima execução conclui a troca
+    oficial = os.path.join(diretorio, nome)
+    guardada = os.path.join(copia, nome)
+    guardou = False
+    if os.path.isdir(oficial):  # na primeira execução com esta lógica pode não existir oficial ainda
+        os.makedirs(copia, exist_ok=True)
+        try:
+            _renomear_com_retentativas(oficial, guardada, progresso_callback=progresso_callback)  # passo 2: pode esperar, a oficial continua no lugar
+        except OSError:
+            _remover_se_vazia(copia)
+            raise
+        guardou = True
+    try:
+        _renomear_rapido(pronta, oficial)  # passo 3: a oficial está fora do lugar, não pode esperar muito
+        return guardou
+    except OSError as erro:
+        if not guardou:
+            raise
+        erro_passo_3 = erro
+    try:
+        _renomear_rapido(guardada, oficial)  # desfaz o passo 2
+    except OSError:
+        # A oficial está fora do lugar: insiste mais tempo para colocar no lugar a nova ou a antiga, o que der primeiro
+        for _ in range(TENTATIVAS_TROCA):
             try:
-                shutil.rmtree(caminho)
-                print(f"[LIMPEZA] Pasta removida: {nome}")
-            except Exception as e:
-                print(f"[LIMPEZA] Erro ao remover '{nome}': {e}")
+                os.rename(pronta, oficial)
+                return guardou  # a nova entrou: a troca deu certo, só demorou
+            except OSError:
+                pass
+            try:
+                os.rename(guardada, oficial)
+                break  # a antiga voltou: a troca não aconteceu
+            except OSError:
+                time.sleep(ESPERA_TROCA_S)
+        else:
+            raise OSError(f"{erro_passo_3}. ATENÇÃO: a pasta oficial '{nome}' ficou fora do lugar (a nova está em '{pronta}' e "
+                          f"a antiga em '{guardada}')") from erro_passo_3
+    raise erro_passo_3
+
+#############################################################################
+
+def _tirar_do_caminho(nome, pronta, copia):
+    # Uma pasta pronta (ex.: Downloads_nova) que sobrou e não pôde ser publicada nunca é apagada (é uma leitura que já foi
+    # por e-mail): vai inteira, por renomeação (tudo ou nada), para a cópia desta troca
+    os.makedirs(copia, exist_ok=True)
+    try:
+        _renomear_rapido(pronta, os.path.join(copia, f"{nome} (não publicada)"))
+    except OSError:
+        _remover_se_vazia(copia)
+        raise
+
+#############################################################################
+
+def publicar_leitura(diretorio, arquivo_log, progresso_callback=None):
+    # Chamada só quando a execução deu certo. Troca a leitura oficial pela nova (rascunho):
+    # 1) as pastas novas (Downloads, Histórico, Logs) saem juntas do rascunho e esperam ao lado da oficial (ex.: Downloads_nova);
+    # 2) pasta por pasta, a oficial atual vai para a cópia (_Leitura anterior <data>);
+    # 3) logo em seguida a nova entra no lugar. Entre 2 e 3 não há espera longa: a oficial nunca fica pela metade.
+    # Se o Downloads não puder ser trocado, as três ficam esperando juntas ao lado (não voltam para o rascunho, que seria
+    # apagado) e o início da próxima execução conclui a troca. As cópias antigas só são apagadas se algo foi guardado.
+    # Devolve True se todas as pastas foram trocadas
+    rascunho = os.path.join(diretorio, PASTA_RASCUNHO)
+    copia = _nome_copia_nova(diretorio)
+    _emitir_progresso(progresso_callback, etapa="publicando", mensagem="Trocando a leitura oficial pela nova.")
+
+    # A leitura conferida não pode mais ser "retomada" pela loja inicial: o marcador sai antes de qualquer troca
+    try:
+        os.remove(os.path.join(rascunho, MARCADOR_INICIO_COMPLETO))
+    except OSError:
+        pass
+
+    publicada = True
+    guardou_alguma = False
+
+    # Passo 1 para as três pastas, antes de mexer em qualquer oficial
+    prontas = []
+    for nome in PASTAS_DA_LEITURA:  # Downloads primeiro: é a pasta que o agente lê
+        nova = os.path.join(rascunho, nome)
+        pronta = os.path.join(diretorio, nome + SUFIXO_PRONTA)
+        if not os.path.isdir(nova):
+            continue
+        try:
+            if os.path.isdir(pronta):  # sobra que nem o início da execução conseguiu publicar
+                try:
+                    _tirar_do_caminho(nome, pronta, copia)
+                except OSError as e:
+                    raise OSError(f"a sobra '{os.path.basename(pronta)}' de uma troca anterior não pôde ser tirada do caminho: {e}") from e
+            _renomear_com_retentativas(nova, pronta, progresso_callback=progresso_callback)
+            prontas.append((nome, pronta))
+        except OSError as erro:
+            publicada = False
+            if nome == "Downloads":
+                log_erro(arquivo_log, f"Não foi possível publicar a pasta 'Downloads' da nova leitura: {erro}. Continua valendo a leitura anterior; a nova ficou no rascunho.")
+                _remover_se_vazia(copia)
+                return False
+            log_erro(arquivo_log, f"Não foi possível publicar a pasta '{nome}' da nova leitura: {erro}. Para esta pasta, continua valendo a leitura anterior.")
+
+    # Passos 2 e 3, pasta por pasta
+    for nome, pronta in prontas:
+        try:
+            guardou_alguma |= _colocar_no_lugar(diretorio, nome, pronta, copia, progresso_callback)
+            print(f"[TROCA] '{nome}' publicada.")
+            continue
+        except OSError as e:
+            erro = e
+        publicada = False
+        if not os.path.isdir(os.path.join(diretorio, nome)):
+            situacao = "A pasta oficial ficou fora do lugar; o início da próxima execução coloca a nova no lugar."
+        else:
+            situacao = "Continua valendo a leitura anterior; a nova ficou pronta ao lado e será publicada no início da próxima execução."
+        if nome == "Downloads":
+            # Sem o Downloads novo, não troca mais nada: Histórico e Logs novos esperam ao lado junto com ele
+            log_erro(arquivo_log, f"Não foi possível publicar a pasta 'Downloads' da nova leitura: {erro}. {situacao}")
+            _remover_se_vazia(copia)
+            return False
+        log_erro(arquivo_log, f"Não foi possível publicar a pasta '{nome}' da nova leitura: {erro}. {situacao}")
+
+    if guardou_alguma:
+        _apagar_copias_antigas(diretorio, copia, arquivo_log)
+    _remover_se_vazia(copia)
+    _remover_se_vazia(rascunho)  # fica vazio depois da troca (se sobrou algo, é apagado na próxima execução)
+    return publicada
+
+#############################################################################
+
+def concluir_troca_interrompida(diretorio, arquivo_log):
+    # Uma pasta pronta ao lado da oficial (ex.: Downloads_nova) só existe se a leitura nova já tinha sido conferida
+    # e enviada, mas a troca não terminou (janela fechada, máquina desligada, pasta em uso). Conclui a troca agora,
+    # Downloads primeiro: se ele não puder ser trocado, as outras também esperam (a oficial não fica misturada).
+    # Não apaga cópias antigas: isso fica para o fim de uma publicação
+    copia = _nome_copia_nova(diretorio)
+    for nome in PASTAS_DA_LEITURA:
+        pronta = os.path.join(diretorio, nome + SUFIXO_PRONTA)
+        if not os.path.isdir(pronta):
+            continue
+        try:
+            _colocar_no_lugar(diretorio, nome, pronta, copia)
+            log_erro(arquivo_log, f"A troca da pasta '{nome}' tinha sido interrompida; foi concluída agora.")
+        except OSError as e:
+            log_erro(arquivo_log, f"Não foi possível concluir a troca interrompida da pasta '{nome}': {e}. Será tentada de novo na próxima execução.")
+            if nome == "Downloads":
+                break
+    _remover_se_vazia(copia)
+
+#############################################################################
+
+def _numero_loja(valor):
+    try:
+        return int(valor)
+    except (ValueError, TypeError):
+        return None
+
+#############################################################################
+
+def _pdfs_com_data(pasta):
+    # {caminho: data de modificação} de cada PDF da pasta (e subpastas)
+    pdfs = {}
+    for raiz, _, nomes in os.walk(pasta):
+        for nome in nomes:
+            if nome.lower().endswith(".pdf"):
+                caminho = os.path.join(raiz, nome)
+                try:
+                    pdfs[caminho] = os.path.getmtime(caminho)
+                except OSError:
+                    pass
+    return pdfs
+
+#############################################################################
+
+def _descartar_presos_e_contar(pasta, presos):
+    # Os PDFs que estavam presos no rascunho desde o início e não foram baixados de novo (mesma data) são apagados, se der,
+    # e nunca contam: só contam os PDFs desta execução
+    for caminho, data in presos.items():
+        try:
+            if os.path.getmtime(caminho) == data:
+                os.remove(caminho)
+        except OSError:
+            pass
+    return sum(1 for caminho, data in _pdfs_com_data(pasta).items() if presos.get(caminho) != data)
 
 #############################################################################
 
 def main(caminho_excel=None, base_path_param=None, loja_inicial=None, update_callback=None, progresso_callback=None): #  parte principal do código
     global _stop_flag, _browser_driver
-    global mediador_dir, historico_dir, download_dir, atrasados_dir
-    global pasta_log, arquivo_log, diretorio_log, caminho_log_hist
+    global mediador_dir, rascunho_dir, historico_dir, download_dir, atrasados_dir
+    global pasta_log, arquivo_log, diretorio_log, caminho_log_hist, execucao_registrada
 
     # MODO DEBUG DOS FILTROS (baixa o que foi filtrado para auditoria)
     global MODO_DEBUG_FILTRO, filtrados_debug_dir, caminho_relatorio_filtros
@@ -1208,21 +1462,42 @@ def main(caminho_excel=None, base_path_param=None, loja_inicial=None, update_cal
     _browser_driver = None
     data_execucao = datetime.now()
 
+    pdfs_presos = {}        # PDFs de uma execução anterior presos no rascunho: {caminho: data de modificação}
+    aviso_rascunho = None
+
     if base_path_param:
         print(f"Diretório de trabalho definido pela interface: {base_path_param}")
         mediador_dir = base_path_param
-        historico_dir = os.path.join(mediador_dir, "Histórico")
-        download_dir = os.path.join(mediador_dir, "Downloads")
+        timestamp_sessao = datetime.now().strftime("%d-%m-%Y_%H-%M")
+
+        log_inicio = os.path.join(PASTA_LOG_PERMANENTE, f"Log Erros_{timestamp_sessao}.txt")  # antes de existir a pasta Logs do rascunho
+        concluir_troca_interrompida(mediador_dir, log_inicio)
+
+        # Tudo desta execução é baixado no rascunho; a leitura oficial (que o agente lê) só muda no fim, se der certo.
+        # Começa do zero: apaga só o rascunho (sobra de execução interrompida). A leitura oficial não é tocada.
+        # Exceção: com loja inicial (retomada manual de uma execução que parou), o rascunho é mantido e a leitura continua nele
+        rascunho_dir = os.path.join(mediador_dir, PASTA_RASCUNHO)
+        retomando = str(loja_inicial or "").strip().isdigit()
+        if os.path.isdir(rascunho_dir) and not retomando:
+            shutil.rmtree(rascunho_dir, ignore_errors=True)
+            if os.path.isdir(rascunho_dir):  # algo ficou preso (ex.: arquivo aberto): segue mesmo assim e registra
+                restantes = sum(len(arquivos) for _, _, arquivos in os.walk(rascunho_dir))
+                pdfs_presos = _pdfs_com_data(os.path.join(rascunho_dir, "Downloads"))
+                aviso_rascunho = (f"{restantes} arquivo(s) da execução anterior não puderam ser apagados de '{rascunho_dir}' "
+                                  f"(provavelmente abertos em outro programa). A execução continua; eles podem aparecer na leitura nova.")
+
+        historico_dir = os.path.join(rascunho_dir, "Histórico")
+        download_dir = os.path.join(rascunho_dir, "Downloads")
         atrasados_dir = os.path.join(download_dir, "ATRASADOS")
-        
+
         filtrados_debug_dir = os.path.join(download_dir, "FILTRADOS_DEBUG")  # Criação do diretório de DEBUG
         caminho_relatorio_filtros = os.path.join(filtrados_debug_dir, "Relatorio_Filtros_Reprovados.txt")
-        
-        pasta_log = os.path.join(mediador_dir, "Logs")
-        timestamp_sessao = datetime.now().strftime("%d-%m-%Y_%H-%M")
+
+        pasta_log = os.path.join(rascunho_dir, "Logs")
         arquivo_log = os.path.join(pasta_log, f"Log Erros_{timestamp_sessao}.txt")
         diretorio_log = os.path.dirname(arquivo_log)
         caminho_log_hist = None
+        execucao_registrada = False  # sem isso, clicar em Iniciar de novo na mesma janela deixava o Histórico vazio
         #LOG DIRETORIO HISTÓRICO
         os.makedirs(diretorio_log, exist_ok=True)
         os.makedirs(download_dir, exist_ok=True)
@@ -1230,6 +1505,8 @@ def main(caminho_excel=None, base_path_param=None, loja_inicial=None, update_cal
         os.makedirs(historico_dir, exist_ok=True)
         os.makedirs(pasta_log, exist_ok=True)
         organizar_Log_erro(PASTA_LOG_PERMANENTE) # mantém só os 30 logs mais recentes no Logs Permanentes
+        if aviso_rascunho:
+            log_erro(arquivo_log, aviso_rascunho)  # depois de criar a pasta Logs: o aviso vai também no e-mail
 
         if MODO_DEBUG_FILTRO:  # Se o modo debug estiver ativo, coloca o cabeçalho temporal no relatório
             os.makedirs(filtrados_debug_dir, exist_ok=True) # Garante que a pasta de filtrados existe
@@ -1338,6 +1615,19 @@ def main(caminho_excel=None, base_path_param=None, loja_inicial=None, update_cal
 
     if browser is not None:
         print("Navegador Iniciado")
+        # A leitura é completa se começa pela primeira linha válida da planilha (o laço segue a ordem da planilha)
+        primeira_loja = next((_numero_loja(r[0]) for r in df.itertuples(index=False) if _numero_loja(r[0]) is not None), None)
+        inicio_completo = iniciar_processamento_agora or (primeira_loja is not None and loja_final_para_iniciar == primeira_loja)
+        if inicio_completo and str(loja_inicial or "").strip().isdigit():
+            # Loja inicial = primeira loja: é uma leitura do zero, então as sobras de uma execução antiga no rascunho saem
+            for pasta in (download_dir, historico_dir):
+                shutil.rmtree(pasta, ignore_errors=True)
+            pdfs_presos = _pdfs_com_data(download_dir)  # o que não pôde ser apagado não conta como baixado
+            for pasta in (download_dir, atrasados_dir, historico_dir):
+                os.makedirs(pasta, exist_ok=True)
+        if inicio_completo:
+            with open(os.path.join(rascunho_dir, MARCADOR_INICIO_COMPLETO), "w", encoding="utf-8") as marcador:
+                marcador.write(f"Leitura iniciada pela primeira loja em {datetime.now().strftime('%d/%m/%Y %H:%M')}\n")
         try:
             browser.get('http://www3.mte.gov.br/sistemas/mediador/ConsultarInstColetivo')
             print("Página carregada")
@@ -1487,7 +1777,8 @@ def main(caminho_excel=None, base_path_param=None, loja_inicial=None, update_cal
                         browser = _browser_driver
                     except Exception as e_restart:
                         # Sem navegador não tem como continuar, encerra a execução (o finally lá embaixo ainda roda)
-                        log_erro(arquivo_log, f"Erro crítico ao reiniciar o navegador, execução encerrada: {str(e_restart)}")
+                        log_erro(arquivo_log, f"Erro crítico ao reiniciar o navegador, execução encerrada: {str(e_restart)}. A leitura nova NÃO foi publicada (continua valendo a anterior).")
+                        _emitir_progresso(progresso_callback, etapa="finalizando", mensagem=MENSAGEM_NAVEGADOR_FALHOU, email_enviado=False, leitura_publicada=False, interrompido=False)
                         return
 
                 MAX_TENTATIVAS_LOJA = 3
@@ -1509,7 +1800,8 @@ def main(caminho_excel=None, base_path_param=None, loja_inicial=None, update_cal
                             browser = _browser_driver
                         except Exception as e_restart:
                             # Sem navegador não tem como continuar, encerra a execução (o finally lá embaixo ainda roda)
-                            log_erro(arquivo_log, f"Erro crítico ao reiniciar o navegador, execução encerrada: {str(e_restart)}")
+                            log_erro(arquivo_log, f"Erro crítico ao reiniciar o navegador, execução encerrada: {str(e_restart)}. A leitura nova NÃO foi publicada (continua valendo a anterior).")
+                            _emitir_progresso(progresso_callback, etapa="finalizando", mensagem=MENSAGEM_NAVEGADOR_FALHOU, email_enviado=False, leitura_publicada=False, interrompido=False)
                             return
                         tentativa_loja += 1
                     else:
@@ -1543,38 +1835,60 @@ def main(caminho_excel=None, base_path_param=None, loja_inicial=None, update_cal
                 contador_lojas_processadas += 1
                 _falhas_consecutivas.pop(numloja, None)
 
+            # Fecha o navegador antes da troca de pastas (ele usa o rascunho como pasta de download)
+            try:
+                browser.quit()
+            except Exception:
+                pass
+            browser = _browser_driver = None
+
+            # Confere a execução: só publica e envia se chegou ao fim (sem interrupção) e baixou pelo menos 1 PDF.
+            # Se der errado, não troca nada, não envia e-mail e registra o motivo; o rascunho é apagado na próxima execução
             email_enviado = False
-            if not _stop_flag:
+            leitura_publicada = False
+            leitura_parcial = not os.path.exists(os.path.join(rascunho_dir, MARCADOR_INICIO_COMPLETO))
+            qtd_pdfs = _descartar_presos_e_contar(download_dir, pdfs_presos)  # PDFs presos de execução anterior não contam
+            if _stop_flag:
+                log_erro(arquivo_log, "Execução interrompida antes do fim. A leitura nova NÃO foi publicada (continua valendo a anterior) e o e-mail não foi enviado.")
+                mensagem_final = "Processo interrompido. A leitura anterior foi mantida e o relatório não foi enviado."
+            elif leitura_parcial:
+                log_erro(arquivo_log, f"A leitura no rascunho não começou pela primeira loja da base (execução pela loja inicial {loja_inicial} sem a parte anterior): é uma leitura parcial e NÃO foi publicada (continua valendo a anterior). O e-mail não foi enviado.")
+                mensagem_final = "Leitura parcial (faltam as lojas anteriores). Nada foi publicado nem enviado."
+            elif qtd_pdfs <= 0:
+                log_erro(arquivo_log, "Nenhum PDF foi baixado nesta execução. A leitura nova NÃO foi publicada (continua valendo a anterior) e o e-mail não foi enviado.")
+                mensagem_final = "Nenhum documento foi baixado. A leitura anterior foi mantida e o relatório não foi enviado."
+            else:
                 print("Processamento concluído.")
-                email_enviado = False
                 arquivo_log_permanente = os.path.join(PASTA_LOG_PERMANENTE, os.path.basename(arquivo_log))
                 try:
-                    email_enviado = enviar_relatorio(mediador_dir, data_execucao, arquivo_log_permanente, caminho_excel)  # caminho_excel: base de dados mostrada no email
+                    email_enviado = enviar_relatorio(rascunho_dir, data_execucao, arquivo_log_permanente, caminho_excel)  # caminho_excel: base de dados mostrada no email
                 except Exception as e_email:
                     log_erro(arquivo_log, f"Erro ao enviar relatório por email: {e_email}")
 
-                if email_enviado:
-                    limpar_diretorio(mediador_dir)
-                else:
-                    print("[LIMPEZA] Email não enviado. Diretório NÃO limpo.")
+                # Publica mesmo se o e-mail falhar: os arquivos ficam na pasta oficial, nada se perde.
+                # Depois da troca, a pasta Logs do rascunho virou a oficial: os erros vão para o log permanente
+                leitura_publicada = publicar_leitura(mediador_dir, arquivo_log_permanente, progresso_callback)
 
-            if _stop_flag:
-                mensagem_final = "Processo interrompido. O relatório não será enviado."
-            elif email_enviado:
-                mensagem_final = "Processamento concluído e relatório enviado por e-mail."
-            else:
-                mensagem_final = "Processamento concluído. Relatório não enviado; verifique os logs."
+                if leitura_publicada and email_enviado:
+                    mensagem_final = "Processamento concluído, relatório enviado e leitura nova publicada."
+                elif leitura_publicada:
+                    mensagem_final = "Leitura nova publicada, mas o relatório não foi enviado; verifique os logs."
+                elif email_enviado:
+                    mensagem_final = "Relatório enviado, mas a leitura nova não foi publicada por completo; verifique os logs."
+                else:
+                    mensagem_final = "Relatório não enviado e leitura nova não publicada por completo; verifique os logs."
 
             _emitir_progresso(
                 progresso_callback,
                 etapa="finalizando",
                 mensagem=mensagem_final,
                 email_enviado=email_enviado,
+                leitura_publicada=leitura_publicada,
                 interrompido=_stop_flag,
             )
 
         except Exception as e:
-            log_erro(arquivo_log, f"Ocorreu um erro na execução principal: {str(e)}", cnpj=locals().get('cnpj'))
+            log_erro(arquivo_log, f"Ocorreu um erro na execução principal: {str(e)}. A leitura nova NÃO foi publicada (continua valendo a anterior).", cnpj=locals().get('cnpj'))
             _emitir_progresso(
                 progresso_callback,
                 etapa="finalizando",
