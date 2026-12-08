@@ -968,10 +968,16 @@ class App:
             self.resumo["lojas"] = total
             self._atualizar_resumo()
             base = os.path.basename(dados.get("base") or self.caminho_arquivo or "")
-            self._definir_atividade(
-                "Base de dados carregada",
-                f"{total} loja(s) serão avaliadas. Base: {base}",
-            )
+            if dados.get("retomada"):
+                self._definir_atividade(
+                    "Retomando a leitura de hoje",
+                    f"Continua depois da loja {dados['retomada']}: {total} loja(s) restantes. Base: {base}",
+                )
+            else:
+                self._definir_atividade(
+                    "Base de dados carregada",
+                    f"{total} loja(s) serão avaliadas. Base: {base}",
+                )
         elif etapa == "navegador":
             self._definir_atividade(
                 "Abrindo navegador",
@@ -1131,6 +1137,8 @@ class App:
             "pelo menos um documento, ele envia o relatório por e-mail e essa leitura passa "
             "a ser a oficial (Downloads, Histórico e Logs); a oficial anterior fica em "
             "_Leitura anterior <data>. Se der errado, a leitura oficial não muda.\n\n"
+            "Se a execução for interrompida, rodar de novo no mesmo dia (sem loja inicial) "
+            "continua de onde parou; em outro dia, começa do zero.\n\n"
             "Os logs permanentes ficam em:\n"
             f"{PASTA_LOG_PERMANENTE}\n\n"
             "Use o botão ABRIR LOGS para acessar essa pasta.",

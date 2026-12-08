@@ -15,6 +15,7 @@ from datetime import datetime
 from pathlib import Path
 import win32com.client
 import configparser
+import json  # progresso da leitura no rascunho (retomada no mesmo dia)
 import shutil
 import pandas as pd
 import re
@@ -39,9 +40,9 @@ PASTA_ANTERIOR = "_Leitura anterior"  # cópia da leitura oficial da semana ante
 PASTAS_DA_LEITURA = ("Downloads", "Histórico", "Logs")
 TENTATIVAS_TROCA = 10  # o Windows não renomeia pasta com arquivo aberto (ex.: o agente lendo um PDF): tenta de novo
 ESPERA_TROCA_S = 30
-# Gravado no rascunho quando a execução começa pela primeira loja da base e o navegador abre. Uma leitura sem ele
-# (ex.: só retomada pela loja inicial, sem a parte anterior) é parcial e nunca é publicada
-MARCADOR_INICIO_COMPLETO = "_inicio_completo.txt"
+# Progresso da leitura no rascunho: dia em que começou, última loja concluída e se chegou ao fim.
+# Rodar de novo no MESMO dia, sem loja inicial, retoma depois da última loja concluída; em outro dia, começa do zero
+ARQUIVO_PROGRESSO = "_progresso.json"
 MENSAGEM_NAVEGADOR_FALHOU = "Não foi possível reabrir o navegador. A leitura anterior foi mantida e o relatório não foi enviado."
 TENTATIVAS_RAPIDAS = 20  # quando a oficial está fora do lugar: tentativas curtas (no máximo ~10 s)
 ESPERA_RAPIDA_S = 0.5
@@ -1331,9 +1332,9 @@ def publicar_leitura(diretorio, arquivo_log, progresso_callback=None):
     copia = _nome_copia_nova(diretorio)
     _emitir_progresso(progresso_callback, etapa="publicando", mensagem="Trocando a leitura oficial pela nova.")
 
-    # A leitura conferida não pode mais ser "retomada" pela loja inicial: o marcador sai antes de qualquer troca
+    # A leitura publicada não pode mais ser retomada: o progresso sai antes de qualquer troca
     try:
-        os.remove(os.path.join(rascunho, MARCADOR_INICIO_COMPLETO))
+        os.remove(os.path.join(rascunho, ARQUIVO_PROGRESSO))
     except OSError:
         pass
 
@@ -1412,6 +1413,40 @@ def concluir_troca_interrompida(diretorio, arquivo_log):
 
 #############################################################################
 
+def _ler_progresso(rascunho):
+    # Sem arquivo (ou ilegível): sem progresso. Falha momentânea de leitura (arquivo em uso): tenta de novo antes de
+    # desistir, porque "sem progresso" faz o rascunho do dia ser apagado
+    caminho = os.path.join(rascunho, ARQUIVO_PROGRESSO)
+    for tentativa in range(3):
+        try:
+            with open(caminho, encoding="utf-8") as arquivo:
+                return json.load(arquivo)
+        except FileNotFoundError:
+            return {}
+        except ValueError:
+            return {}
+        except OSError:
+            if tentativa < 2:
+                time.sleep(1)
+    return {}
+
+#############################################################################
+
+def _atualizar_progresso(rascunho, **campos):
+    # Grava data/ultima_loja/concluida no rascunho. Falha ao gravar não para a execução (só a retomada fica sem dado)
+    progresso = _ler_progresso(rascunho)
+    progresso.update(campos)
+    caminho = os.path.join(rascunho, ARQUIVO_PROGRESSO)
+    try:
+        # Grava num temporário e troca de uma vez: se o robô cair no meio, o progresso anterior continua inteiro
+        with open(caminho + ".tmp", "w", encoding="utf-8") as arquivo:
+            json.dump(progresso, arquivo, ensure_ascii=False)
+        os.replace(caminho + ".tmp", caminho)
+    except OSError as e:
+        print(f"Não foi possível gravar o progresso da leitura: {e}")
+
+#############################################################################
+
 def _numero_loja(valor):
     try:
         return int(valor)
@@ -1464,6 +1499,8 @@ def main(caminho_excel=None, base_path_param=None, loja_inicial=None, update_cal
 
     pdfs_presos = {}        # PDFs de uma execução anterior presos no rascunho: {caminho: data de modificação}
     aviso_rascunho = None
+    retomar_apos = None     # última loja concluída hoje: a execução retoma na loja seguinte
+    continua_rascunho = False
 
     if base_path_param:
         print(f"Diretório de trabalho definido pela interface: {base_path_param}")
@@ -1474,11 +1511,17 @@ def main(caminho_excel=None, base_path_param=None, loja_inicial=None, update_cal
         concluir_troca_interrompida(mediador_dir, log_inicio)
 
         # Tudo desta execução é baixado no rascunho; a leitura oficial (que o agente lê) só muda no fim, se der certo.
-        # Começa do zero: apaga só o rascunho (sobra de execução interrompida). A leitura oficial não é tocada.
-        # Exceção: com loja inicial (retomada manual de uma execução que parou), o rascunho é mantido e a leitura continua nele
+        # Rascunho do mesmo dia que não chegou ao fim: continua nele. Sem loja inicial, retoma sozinho depois da última
+        # loja concluída; com loja inicial, começa pela loja escolhida (decisão de quem roda). Em qualquer outro caso
+        # (outro dia, leitura que já chegou ao fim, sem rascunho), apaga o rascunho e começa do zero.
+        # A leitura oficial nunca é tocada aqui
         rascunho_dir = os.path.join(mediador_dir, PASTA_RASCUNHO)
-        retomando = str(loja_inicial or "").strip().isdigit()
-        if os.path.isdir(rascunho_dir) and not retomando:
+        hoje = datetime.now().strftime("%d/%m/%Y")
+        progresso = _ler_progresso(rascunho_dir)
+        continua_rascunho = progresso.get("data") == hoje and not progresso.get("concluida")
+        if continua_rascunho and not str(loja_inicial or "").strip():
+            retomar_apos = progresso.get("ultima_loja")  # None: parou antes da 1ª loja; recomeça do início no mesmo rascunho
+        if os.path.isdir(rascunho_dir) and not continua_rascunho:
             shutil.rmtree(rascunho_dir, ignore_errors=True)
             if os.path.isdir(rascunho_dir):  # algo ficou preso (ex.: arquivo aberto): segue mesmo assim e registra
                 restantes = sum(len(arquivos) for _, _, arquivos in os.walk(rascunho_dir))
@@ -1507,6 +1550,8 @@ def main(caminho_excel=None, base_path_param=None, loja_inicial=None, update_cal
         organizar_Log_erro(PASTA_LOG_PERMANENTE) # mantém só os 30 logs mais recentes no Logs Permanentes
         if aviso_rascunho:
             log_erro(arquivo_log, aviso_rascunho)  # depois de criar a pasta Logs: o aviso vai também no e-mail
+        if not continua_rascunho:
+            _atualizar_progresso(rascunho_dir, data=hoje, ultima_loja=None, concluida=False)
 
         if MODO_DEBUG_FILTRO:  # Se o modo debug estiver ativo, coloca o cabeçalho temporal no relatório
             os.makedirs(filtrados_debug_dir, exist_ok=True) # Garante que a pasta de filtrados existe
@@ -1574,11 +1619,22 @@ def main(caminho_excel=None, base_path_param=None, loja_inicial=None, update_cal
             print(f"Valor '{loja_inicial}' inválido para loja inicial. Iniciando do começo.")
             iniciar_processamento_agora = True
 
+    if retomar_apos is not None and retomar_apos not in {str(n) for n in (_numero_loja(r[0]) for r in df.itertuples(index=False)) if n is not None}:
+        # A loja onde parou não está mais na planilha: refaz desde o início, no mesmo rascunho
+        print(f"AVISO: a última loja concluída hoje ({retomar_apos}) não está na planilha. Recomeçando do início.")
+        retomar_apos = None
+    if retomar_apos is not None:
+        print(f"--- Retomando a leitura de hoje depois da loja {retomar_apos}. ---")
+
     total_lojas_planejadas = 0
+    passou_da_retomada = retomar_apos is None
     for row in df.itertuples(index=False):
         try:
             numero_loja = int(row[0])
         except (ValueError, TypeError):
+            continue
+        if not passou_da_retomada:
+            passou_da_retomada = str(numero_loja) == retomar_apos
             continue
         if not iniciar_processamento_agora and loja_final_para_iniciar is not None:
             if numero_loja < loja_final_para_iniciar:
@@ -1592,6 +1648,7 @@ def main(caminho_excel=None, base_path_param=None, loja_inicial=None, update_cal
         base=caminho_excel,
         pasta=base_path_param,
         loja_inicial=loja_inicial,
+        retomada=retomar_apos,
     )
 
     # Chama a função criar_browser    
@@ -1615,19 +1672,6 @@ def main(caminho_excel=None, base_path_param=None, loja_inicial=None, update_cal
 
     if browser is not None:
         print("Navegador Iniciado")
-        # A leitura é completa se começa pela primeira linha válida da planilha (o laço segue a ordem da planilha)
-        primeira_loja = next((_numero_loja(r[0]) for r in df.itertuples(index=False) if _numero_loja(r[0]) is not None), None)
-        inicio_completo = iniciar_processamento_agora or (primeira_loja is not None and loja_final_para_iniciar == primeira_loja)
-        if inicio_completo and str(loja_inicial or "").strip().isdigit():
-            # Loja inicial = primeira loja: é uma leitura do zero, então as sobras de uma execução antiga no rascunho saem
-            for pasta in (download_dir, historico_dir):
-                shutil.rmtree(pasta, ignore_errors=True)
-            pdfs_presos = _pdfs_com_data(download_dir)  # o que não pôde ser apagado não conta como baixado
-            for pasta in (download_dir, atrasados_dir, historico_dir):
-                os.makedirs(pasta, exist_ok=True)
-        if inicio_completo:
-            with open(os.path.join(rascunho_dir, MARCADOR_INICIO_COMPLETO), "w", encoding="utf-8") as marcador:
-                marcador.write(f"Leitura iniciada pela primeira loja em {datetime.now().strftime('%d/%m/%Y %H:%M')}\n")
         try:
             browser.get('http://www3.mte.gov.br/sistemas/mediador/ConsultarInstColetivo')
             print("Página carregada")
@@ -1656,6 +1700,12 @@ def main(caminho_excel=None, base_path_param=None, loja_inicial=None, update_cal
                     else:
                         print(f"Pulando loja: {numloja_atual}...")
                         continue
+
+                if retomar_apos is not None:  # lojas já concluídas hoje, até a última (inclusive)
+                    if numloja_atual == retomar_apos:
+                        retomar_apos = None
+                    print(f"Já concluída hoje: {numloja_atual}...")
+                    continue
                 
                 if numloja_atual == 'None': continue
                 
@@ -1693,6 +1743,7 @@ def main(caminho_excel=None, base_path_param=None, loja_inicial=None, update_cal
                         resultado="PULADA",
                         motivo="Loja fechada",
                     )
+                    _atualizar_progresso(rascunho_dir, ultima_loja=numloja)
                     continue
                 if not sind_bruto or sind_bruto.lower() in ("nan", "none"):
                     registrar_loja_pulada(numloja, cnpj, municipio, "não informado", "Código do sindicato não informado - foi pulada")
@@ -1707,6 +1758,7 @@ def main(caminho_excel=None, base_path_param=None, loja_inicial=None, update_cal
                         resultado="PULADA",
                         motivo="Código do sindicato não informado",
                     )
+                    _atualizar_progresso(rascunho_dir, ultima_loja=numloja)
                     continue 
 
                 dias_de_atraso = 0
@@ -1761,6 +1813,7 @@ def main(caminho_excel=None, base_path_param=None, loja_inicial=None, update_cal
                         resultado="PULADA",
                         motivo="CNPJ ausente ou inválido",
                     )
+                    _atualizar_progresso(rascunho_dir, ultima_loja=numloja)
                     continue
 
                 if contador_lojas_processadas > 0 and contador_lojas_processadas % RESTART_A_CADA == 0:  # Retart periódico do driver
@@ -1807,6 +1860,10 @@ def main(caminho_excel=None, base_path_param=None, loja_inicial=None, update_cal
                     else:
                         processado = True
 
+                if _stop_flag:
+                    # Interrompida no meio da loja: ela NÃO conta como concluída (a retomada de hoje refaz esta loja)
+                    break
+
                 # Se a loja deu erro nas 3 tentativas, registra no histórico pra ela não sumir sem deixar rastro
                 if not processado:
                     registrar_loja_pulada(numloja, cnpj, municipio, codsind, f"Erro após {MAX_TENTATIVAS_LOJA} tentativas - foi pulada")
@@ -1834,6 +1891,10 @@ def main(caminho_excel=None, base_path_param=None, loja_inicial=None, update_cal
 
                 contador_lojas_processadas += 1
                 _falhas_consecutivas.pop(numloja, None)
+                _atualizar_progresso(rascunho_dir, ultima_loja=numloja)  # se parar, a retomada de hoje começa na próxima
+
+            if not _stop_flag:
+                _atualizar_progresso(rascunho_dir, concluida=True)  # chegou ao fim: rodar de novo hoje começa do zero
 
             # Fecha o navegador antes da troca de pastas (ele usa o rascunho como pasta de download)
             try:
@@ -1846,14 +1907,10 @@ def main(caminho_excel=None, base_path_param=None, loja_inicial=None, update_cal
             # Se der errado, não troca nada, não envia e-mail e registra o motivo; o rascunho é apagado na próxima execução
             email_enviado = False
             leitura_publicada = False
-            leitura_parcial = not os.path.exists(os.path.join(rascunho_dir, MARCADOR_INICIO_COMPLETO))
             qtd_pdfs = _descartar_presos_e_contar(download_dir, pdfs_presos)  # PDFs presos de execução anterior não contam
             if _stop_flag:
                 log_erro(arquivo_log, "Execução interrompida antes do fim. A leitura nova NÃO foi publicada (continua valendo a anterior) e o e-mail não foi enviado.")
                 mensagem_final = "Processo interrompido. A leitura anterior foi mantida e o relatório não foi enviado."
-            elif leitura_parcial:
-                log_erro(arquivo_log, f"A leitura no rascunho não começou pela primeira loja da base (execução pela loja inicial {loja_inicial} sem a parte anterior): é uma leitura parcial e NÃO foi publicada (continua valendo a anterior). O e-mail não foi enviado.")
-                mensagem_final = "Leitura parcial (faltam as lojas anteriores). Nada foi publicado nem enviado."
             elif qtd_pdfs <= 0:
                 log_erro(arquivo_log, "Nenhum PDF foi baixado nesta execução. A leitura nova NÃO foi publicada (continua valendo a anterior) e o e-mail não foi enviado.")
                 mensagem_final = "Nenhum documento foi baixado. A leitura anterior foi mantida e o relatório não foi enviado."
