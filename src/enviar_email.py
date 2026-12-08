@@ -2,6 +2,8 @@ import smtplib
 import os
 import html  # html.escape: evita que caracteres como & e < no caminho da base quebrem o email
 import glob
+import shutil
+import tempfile
 import subprocess
 import configparser
 from email.mime.multipart import MIMEMultipart
@@ -88,9 +90,48 @@ def contar_arquivos_download(diretorio_downloads):
 
 PASTAS_DA_LEITURA = ("Downloads", "Histórico", "Logs")
 
-def compactar_pasta_7z(pasta_origem, data_execucao=None):
+def _copiar_com_pdfs_expandidos(origem, destino):
+    # Copia Downloads, Histórico e Logs para destino, regravando cada PDF sem a compressão interna (expand=255).
+    # Comprimido por dentro, cada PDF esconde do 7-Zip o que se repete entre os arquivos (a mesma CCT baixada para
+    # várias lojas, as mesmas fontes); expandido, o 7-Zip aproveita essa repetição e o .7z fica bem menor
+    # (teste com 412 PDFs: de 15,6 MB para 3,9 MB). PDF que não abrir vai como está.
+    # Devolve (PDFs expandidos, total de PDFs)
+    import pymupdf  # só aqui: se não estiver instalado, a compactação segue sem expandir (ver compactar_pasta_7z)
+
+    expandidos = total = 0
+    for nome in PASTAS_DA_LEITURA:
+        for raiz, _, arquivos in os.walk(os.path.join(origem, nome)):
+            raiz_destino = os.path.join(destino, os.path.relpath(raiz, origem))
+            os.makedirs(raiz_destino, exist_ok=True)  # cria também as pastas vazias (ex.: Logs sem erros)
+            for arquivo in arquivos:
+                de = os.path.join(raiz, arquivo)
+                para = os.path.join(raiz_destino, arquivo)
+                if arquivo.lower().endswith(".pdf"):
+                    total += 1
+                    try:
+                        with pymupdf.open(de) as doc:
+                            if not doc.is_pdf:  # ex.: página de erro em HTML salva como .pdf: vai como está
+                                raise ValueError("não é um PDF")
+                            # expand=255 descomprime tudo; deflate_images mantém as imagens (JPEG) comprimidas:
+                            # descomprimidas elas ficam enormes e não se repetem entre os PDFs
+                            doc.save(para, expand=255, deflate_images=True)
+                        expandidos += 1
+                        continue
+                    except Exception:
+                        pass  # PDF com problema vai como está (abaixo)
+                shutil.copy2(de, para)
+    return expandidos, total
+
+def _apagar_copias_temporarias_antigas():
+    # Sobras de uma compactação interrompida (janela fechada, máquina desligada): o finally não chegou a rodar
+    for pasta in glob.glob(os.path.join(glob.escape(tempfile.gettempdir()), "mediador_7z_*")):
+        shutil.rmtree(pasta, ignore_errors=True)
+
+def compactar_pasta_7z(pasta_origem, data_execucao=None, arquivo_log=None):
+    # arquivo_log: onde registrar quando os PDFs não puderam ser expandidos (o .exe não tem console para o print)
     # Compacta as pastas da leitura (Downloads, Histórico e Logs) que estão dentro de pasta_origem.
-    # O .7z fica na pasta acima (a pasta de trabalho) e é apagado depois do envio
+    # O .7z fica na pasta acima (a pasta de trabalho) e é apagado depois do envio.
+    # Os PDFs vão expandidos (ver _copiar_com_pdfs_expandidos); a leitura em si não é alterada
     pasta_origem = os.path.normpath(pasta_origem)
 
     if not os.path.isfile(SEVENZIP_PATH):
@@ -103,17 +144,36 @@ def compactar_pasta_7z(pasta_origem, data_execucao=None):
     nome_arquivo = f"leitura_mediador_{data_ref.strftime('%d-%m-%Y')}.7z"
     pasta_pai = os.path.dirname(pasta_origem)
     caminho_7z = os.path.join(pasta_pai, nome_arquivo)
+    _limpar_arquivo(caminho_7z)  # sobra de uma execução derrubada: o "7z a" acrescentaria arquivos nela
 
+    # Cópia temporária com os PDFs expandidos (ocupa ~2 a 3x a leitura enquanto compacta; apagada no finally)
+    _apagar_copias_temporarias_antigas()
+    pasta_temp = None
     try:
-        # cwd=pasta_origem e nomes relativos: no anexo, as pastas aparecem na raiz (sem a pasta do rascunho em volta)
+        try:
+            pasta_temp = tempfile.mkdtemp(prefix="mediador_7z_")
+            expandidos, total = _copiar_com_pdfs_expandidos(pasta_origem, pasta_temp)
+            pasta_para_compactar = pasta_temp
+            print(f"[EMAIL] {expandidos} de {total} PDF(s) expandidos para compactar melhor.")
+            if expandidos < total:
+                _log_erro_email(arquivo_log, f"[EMAIL] Aviso: {total - expandidos} de {total} PDF(s) não puderam ser expandidos e foram compactados como estão.")
+        except Exception as e:
+            # Sem PyMuPDF, sem espaço em disco etc.: compacta os originais (o .7z fica maior, mas o envio não para)
+            _log_erro_email(arquivo_log, f"[EMAIL] Aviso: não foi possível expandir os PDFs ({e}); compactando os originais (o anexo fica maior).")
+            if pasta_temp:
+                shutil.rmtree(pasta_temp, ignore_errors=True)  # libera o espaço da cópia parcial antes de compactar
+            pasta_para_compactar = pasta_origem
+
+        # cwd e nomes relativos: no anexo, as pastas aparecem na raiz (sem a pasta do rascunho em volta).
+        # -mx=9: compressão máxima; procura repetição num trecho bem maior, o que aproveita a semelhança entre os PDFs
         resultado = subprocess.run(
             [
                 SEVENZIP_PATH,
-                "a", "-t7z", "-mx=5",
+                "a", "-t7z", "-mx=9",
                 caminho_7z,
                 *PASTAS_DA_LEITURA
             ],
-            cwd=pasta_origem,
+            cwd=pasta_para_compactar,
             capture_output=True,
             text=True,
             timeout=TIMEOUT_7Z,
@@ -132,6 +192,9 @@ def compactar_pasta_7z(pasta_origem, data_execucao=None):
     except Exception:
         _limpar_arquivo(caminho_7z)
         raise
+    finally:
+        if pasta_temp:
+            shutil.rmtree(pasta_temp, ignore_errors=True)  # apaga a cópia expandida, dando certo ou errado
 
 ################################################################
 
@@ -193,8 +256,11 @@ def _log_erro_email(arquivo_log, mensagem):
     )
     print(layout_mensagem)
     if arquivo_log:
-        with open(arquivo_log, "a", encoding="utf-8") as log:
-            log.write(layout_mensagem)
+        try:
+            with open(arquivo_log, "a", encoding="utf-8") as log:
+                log.write(layout_mensagem)
+        except OSError as e:  # não gravar o log não pode impedir o envio
+            print(f"[EMAIL] Não foi possível gravar o log em {arquivo_log}: {e}")
 
 ################################################################
 
@@ -220,7 +286,7 @@ def enviar_relatorio(pasta_leitura, data_execucao=None, arquivo_log=None, caminh
 
     print("[EMAIL] Compactando pasta de leitura...")
     try:
-        caminho_7z = compactar_pasta_7z(pasta_leitura, data_ref)
+        caminho_7z = compactar_pasta_7z(pasta_leitura, data_ref, arquivo_log)
     except Exception as e:
         _log_erro_email(arquivo_log, f"[EMAIL] Erro ao compactar: {e}")
         return False
